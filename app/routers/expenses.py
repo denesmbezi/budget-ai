@@ -20,7 +20,8 @@ class ExpenseIn(BaseModel):
 class LimitsIn(BaseModel):
     daily: Optional[float] = Field(default=None, gt=0)
     weekly: Optional[float] = Field(default=None, gt=0)
-    monthly_income: Optional[float] = Field(default=None, gt=0)  # in TZS
+    income: Optional[float] = Field(default=None, gt=0)  # salary/earning in TZS
+    income_period: str = "monthly"  # daily | weekly | monthly
 
 
 @router.post("/expenses")
@@ -61,10 +62,37 @@ def delete_expense(expense_id: int):
 @router.put("/limits")
 def set_limits(l: LimitsIn):
     with get_conn() as conn:
-        for k, v in (("daily", l.daily), ("weekly", l.weekly), ("monthly_income", l.monthly_income)):
+        if l.income is not None:
+            factor = {"daily": 30, "weekly": 52 / 12, "monthly": 1}.get(l.income_period)
+            if factor is None:
+                raise HTTPException(422, "income_period must be daily, weekly or monthly")
+            conn.execute("INSERT OR REPLACE INTO settings VALUES ('monthly_income', ?)", (round(l.income * factor),))
+            # new earnings => forget old manual limits so limits are recalculated automatically
+            if l.daily is None:
+                conn.execute("DELETE FROM settings WHERE key='daily'")
+            if l.weekly is None:
+                conn.execute("DELETE FROM settings WHERE key='weekly'")
+            conn.execute("INSERT OR REPLACE INTO settings VALUES ('income_input', ?)", (l.income,))
+            conn.execute("INSERT OR REPLACE INTO settings VALUES ('income_period', ?)",
+                         (["daily", "weekly", "monthly"].index(l.income_period),))
+        for k, v in (("daily", l.daily), ("weekly", l.weekly)):
             if v is not None:
                 conn.execute("INSERT OR REPLACE INTO settings VALUES (?,?)", (k, v))
     return {"ok": True}
+
+
+@router.get("/limits")
+def get_limits():
+    with get_conn() as conn:
+        d = {r["key"]: r["value"] for r in conn.execute("SELECT * FROM settings")}
+    if "income_period" in d:
+        d["income_period"] = ["daily", "weekly", "monthly"][int(d["income_period"])]
+    return d
+
+
+@router.get("/status")
+def get_status():
+    return analysis.status()
 
 
 @router.get("/summary")

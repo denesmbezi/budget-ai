@@ -89,3 +89,59 @@ def advice(days: int = 30) -> dict:
         "Give me short advice to control spending per day and per week."
     )
     return {"advice": ask_ai(prompt, SYSTEM), "summary": s}
+
+
+def _level(spent: float, limit):
+    if not limit:
+        return "none", 0
+    pct = round(spent / limit * 100)
+    return ("over" if pct > 100 else "warn" if pct >= 80 else "ok"), pct
+
+
+def status() -> dict:
+    """Live monitoring: spending today / this week / this month vs limits."""
+    today = date.today()
+    week_start = today - timedelta(days=today.weekday())  # Monday
+    month_start = today.replace(day=1)
+    with get_conn() as conn:
+        def spent_since(d):
+            return conn.execute("SELECT COALESCE(SUM(amount_tzs),0) FROM expenses WHERE spent_on >= ? AND spent_on <= ?",
+                                (d.isoformat(), today.isoformat())).fetchone()[0]
+        spent = {"daily": spent_since(today), "weekly": spent_since(week_start), "monthly": spent_since(month_start)}
+    s = summary(30)
+    with get_conn() as conn:
+        manual_daily = conn.execute("SELECT value FROM settings WHERE key='daily'").fetchone()
+    auto = bool(s["monthly_income"]) and not manual_daily
+    base_daily = s["suggested_daily_limit"]
+    if auto:
+        # Adaptive limit: what is left of this month's spendable money (80% of income)
+        # divided by the days left (including today). Overspending yesterday shrinks today's limit.
+        nxt = month_start.replace(year=month_start.year + (month_start.month == 12), month=month_start.month % 12 + 1)
+        days_left = (nxt - today).days
+        spendable = s["monthly_income"] * 0.8
+        spent_before_today = spent["monthly"] - spent["daily"]
+        base_daily = _round500(spendable / (nxt - month_start).days)
+        s["suggested_daily_limit"] = max(0, round((spendable - spent_before_today) / days_left))
+        s["suggested_weekly_limit"] = base_daily * 7
+        s["limit_basis"] = (f"auto: 80% of your monthly earnings ({round(spendable):,} TZS) spread over the month = "
+                            f"{base_daily:,} TZS/day; today's limit adjusts to what is left for the remaining {days_left} days")
+    limits = {"daily": s["suggested_daily_limit"], "weekly": s["suggested_weekly_limit"],
+              "monthly": s["monthly_income"]}
+    out, alerts = {}, []
+    names = {"daily": "today", "weekly": "this week", "monthly": "this month"}
+    for k in ("daily", "weekly", "monthly"):
+        lvl, pct = _level(spent[k], limits[k])
+        out[k] = {"spent": round(spent[k]), "limit": limits[k], "percent": pct, "level": lvl,
+                  "remaining": round(limits[k] - spent[k]) if limits[k] else None}
+        if lvl == "over":
+            alerts.append({"level": "over", "message": f"You went over your limit {names[k]} by {round(spent[k]-limits[k]):,} TZS."})
+        elif lvl == "warn":
+            alerts.append({"level": "warn", "message": f"You have used {pct}% of your limit {names[k]}."})
+    # month projection
+    days_in_month = (month_start.replace(month=month_start.month % 12 + 1, day=1) if month_start.month < 12
+                     else month_start.replace(year=month_start.year + 1, month=1, day=1)) - month_start
+    projected = spent["monthly"] / today.day * days_in_month.days
+    if limits["monthly"] and projected > limits["monthly"] and out["monthly"]["level"] != "over":
+        alerts.append({"level": "warn", "message": f"At this pace you will spend about {round(projected):,} TZS this month, above your income."})
+    return {"status": out, "alerts": alerts, "auto_limits": auto, "base_daily": base_daily, "projected_month": round(projected),
+            "limit_basis": s["limit_basis"], "per_purpose": s["per_purpose"], "reliability": s["reliability"]}

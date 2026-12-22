@@ -1,0 +1,66 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+  <meta charset="UTF-8">
+  <meta name="viewport" content="width=device-width, initial-scale=1">
+  <title>Budget AI</title>
+  <link rel="stylesheet" href="/static/style.css">
+</head>
+<body>
+  <header><h1>💰 Budget AI</h1><span id="updated"></span></header>
+  <main>
+    <div id="alerts"></div>
+
+    <section class="cards" id="cards"></section>
+
+    <div class="grid">
+      <section class="panel">
+        <h2>Add expense</h2>
+        <form id="expense-form">
+          <input type="number" id="amount" placeholder="Amount" min="1" step="any" required>
+          <select id="currency">
+            <option>TZS</option><option>USD</option><option>KES</option><option>EUR</option>
+            <option>GBP</option><option>UGX</option><option>RWF</option><option>CNY</option><option>AED</option>
+          </select>
+          <input type="text" id="purpose" placeholder="What for? (e.g. bajaji, breakfast)" required>
+          <input type="date" id="spent_on">
+          <button type="submit">Add</button>
+        </form>
+      </section>
+
+      <section class="panel">
+        <h2>My earnings &amp; limits</h2>
+        <form id="limits-form">
+          <label>Earning (TZS)</label>
+          <div class="row">
+            <input type="number" id="income" placeholder="e.g. 500000" min="1" step="any">
+            <select id="income_period">
+              <option value="monthly">per month</option>
+              <option value="weekly">per week</option>
+              <option value="daily">per day</option>
+            </select>
+          </div>
+          <label>Daily limit (optional, TZS)</label>
+          <input type="number" id="daily" min="1" step="any" placeholder="leave empty = automatic">
+          <label>Weekly limit (optional, TZS)</label>
+          <input type="number" id="weekly" min="1" step="any" placeholder="auto from daily">
+          <button type="submit">Save</button>
+          <p class="hint" id="basis"></p>
+        </form>
+      </section>
+    </div>
+
+    <section class="panel">
+      <h2>AI advice <button id="advice-btn" class="small">Get advice</button></h2>
+      <pre id="advice">Press "Get advice" to analyze your spending.</pre>
+    </section>
+
+    <section class="panel">
+      <h2>Recent expenses</h2>
+      <table><thead><tr><th>Date</th><th>For</th><th>Amount</th><th>In TZS</th><th></th></tr></thead>
+      <tbody id="expenses"></tbody></table>
+    </section>
+  </main>
+  <script src="/static/app.js"></script>
+</body>
+</html>
