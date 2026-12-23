@@ -102,4 +102,7 @@ def get_summary(days: int = 30):
 
 @router.get("/advice")
 def get_advice(days: int = 30):
-    return analysis.advice(days)
+    try:
+        return analysis.advice(days)
+    except RuntimeError as err:
+        raise HTTPException(503, str(err))
