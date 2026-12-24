@@ -1,22 +1,13 @@
-from contextlib import asynccontextmanager
 from pathlib import Path
 
 from fastapi import FastAPI
+from fastapi.middleware.cors import CORSMiddleware
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
-from fastapi.middleware.cors import CORSMiddleware
 
-from app.database import init_db
-from app.routers import expenses_router
+from app.routers import auth_router, expenses_router
 
-
-@asynccontextmanager
-async def lifespan(app: FastAPI):
-    init_db()
-    yield
-
-
-app = FastAPI(title="Budget AI", lifespan=lifespan)
+app = FastAPI(title="Budget AI")
 
 app.add_middleware(
     CORSMiddleware,
@@ -25,8 +16,8 @@ app.add_middleware(
     allow_headers=["*"],
 )
 
+app.include_router(auth_router)
 app.include_router(expenses_router)
-
 
 FRONTEND_DIR = Path(__file__).resolve().parent / "frontend"
 

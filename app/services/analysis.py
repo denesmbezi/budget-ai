@@ -1,6 +1,7 @@
 from datetime import date, timedelta
+from typing import Optional
 
-from app.database import get_conn
+from app.services import supabase_client as sb
 from app.services.together_ import ask_ai
 
 SYSTEM = """You are a personal budget coach for a person living in Tanzania. All money is in Tanzanian Shillings (TZS, TSh).
@@ -20,41 +21,61 @@ def _round500(x: float) -> int:
     return int(max(500, round(x / 500) * 500))
 
 
-def summary(days: int = 30) -> dict:
+def get_settings(access_token: str) -> dict:
+    rows = sb.select(
+        "user_settings",
+        access_token,
+        params={"select": "daily,weekly,monthly_income,income_input,income_period", "limit": "1"},
+    )
+    return rows[0] if rows else {}
+
+
+def _fetch_expenses(access_token: str, start: date, end: Optional[date] = None) -> list[dict]:
+    params: list[tuple[str, str]] = [
+        ("select", "spent_on,purpose,amount_tzs"),
+        ("spent_on", f"gte.{start.isoformat()}"),
+        ("order", "spent_on.asc"),
+    ]
+    if end is not None:
+        params.append(("spent_on", f"lte.{end.isoformat()}"))
+    return sb.select("expenses", access_token, params=params)  # type: ignore[arg-type]
+
+
+def summary(access_token: str, days: int = 30) -> dict:
     today = date.today()
-    start = (today - timedelta(days=days - 1)).isoformat()
-    with get_conn() as conn:
-        rows = conn.execute(
-            "SELECT spent_on, purpose, amount_tzs FROM expenses WHERE spent_on >= ? ORDER BY spent_on",
-            (start,),
-        ).fetchall()
-        limits = {r["key"]: r["value"] for r in conn.execute("SELECT * FROM settings")}
-    per_day, per_purpose = {}, {}
+    start = today - timedelta(days=days - 1)
+    rows = _fetch_expenses(access_token, start)
+    limits = get_settings(access_token)
+
+    per_day: dict[str, float] = {}
+    per_purpose: dict[str, float] = {}
     for r in rows:
-        per_day[r["spent_on"]] = per_day.get(r["spent_on"], 0) + r["amount_tzs"]
+        amt = float(r["amount_tzs"])
+        per_day[r["spent_on"]] = per_day.get(r["spent_on"], 0.0) + amt
         k = r["purpose"].lower()
-        per_purpose[k] = per_purpose.get(k, 0) + r["amount_tzs"]
+        per_purpose[k] = per_purpose.get(k, 0.0) + amt
     total = sum(per_day.values())
 
     tracked_days = 0
     avg_daily = 0.0
     if per_day:
         first = date.fromisoformat(min(per_day))
-        tracked_days = (today - first).days + 1
+        tracked_days = max(1, (today - first).days + 1)
         avg_daily = total / tracked_days
 
-    # Suggested limits computed from real data (not by the AI)
     income = limits.get("monthly_income")
+    manual_daily = limits.get("daily")
+    manual_weekly = limits.get("weekly")
     suggested_daily = None
     basis = None
-    if limits.get("daily"):
-        suggested_daily, basis = limits["daily"], "your own daily limit"
+    if manual_daily is not None:
+        suggested_daily, basis = round(manual_daily), "your own daily limit"
     elif income:
         suggested_daily, basis = _round500(income * 0.8 / 30), "80% of your monthly income (20% saved)"
     elif per_day:
         suggested_daily = _round500(avg_daily * (0.9 if tracked_days >= 7 else 1.0))
         basis = "your actual average daily spending" + (" minus 10%" if tracked_days >= 7 else " (too little data to cut yet)")
-    suggested_weekly = limits.get("weekly") or (suggested_daily * 7 if suggested_daily else None)
+    suggested_weekly = round(manual_weekly) if manual_weekly is not None else (suggested_daily * 7 if suggested_daily is not None else None)
 
     week_start = (today - timedelta(days=6)).isoformat()
     return {
@@ -67,15 +88,15 @@ def summary(days: int = 30) -> dict:
         "today": round(per_day.get(today.isoformat(), 0)),
         "per_day": {d: round(v) for d, v in per_day.items()},
         "per_purpose": {k: round(v) for k, v in sorted(per_purpose.items(), key=lambda x: -x[1])},
-        "monthly_income": income,
+        "monthly_income": round(income) if income is not None else None,
         "suggested_daily_limit": suggested_daily,
         "suggested_weekly_limit": suggested_weekly,
         "limit_basis": basis,
     }
 
 
-def advice(days: int = 30) -> dict:
-    s = summary(days)
+def advice(access_token: str, days: int = 30) -> dict:
+    s = summary(access_token, days)
     if not s["per_day"]:
         return {"advice": "No expenses recorded yet. Add some first.", "summary": s}
     prompt = (
@@ -91,31 +112,43 @@ def advice(days: int = 30) -> dict:
     return {"advice": ask_ai(prompt, SYSTEM), "summary": s}
 
 
-def _level(spent: float, limit):
-    if not limit:
+def _level(spent: float, limit: Optional[float]):
+    if limit is None:
         return "none", 0
+    if limit <= 0:
+        return ("over", 100) if spent > 0 else ("warn", 100)
     pct = round(spent / limit * 100)
     return ("over" if pct > 100 else "warn" if pct >= 80 else "ok"), pct
 
 
-def status() -> dict:
+def status(access_token: str) -> dict:
     """Live monitoring: spending today / this week / this month vs limits."""
     today = date.today()
     week_start = today - timedelta(days=today.weekday())  # Monday
     month_start = today.replace(day=1)
-    with get_conn() as conn:
-        def spent_since(d):
-            return conn.execute("SELECT COALESCE(SUM(amount_tzs),0) FROM expenses WHERE spent_on >= ? AND spent_on <= ?",
-                                (d.isoformat(), today.isoformat())).fetchone()[0]
-        spent = {"daily": spent_since(today), "weekly": spent_since(week_start), "monthly": spent_since(month_start)}
-    s = summary(30)
-    with get_conn() as conn:
-        manual_daily = conn.execute("SELECT value FROM settings WHERE key='daily'").fetchone()
-    auto = bool(s["monthly_income"]) and not manual_daily
+    earliest = min(week_start, month_start)
+    rows = _fetch_expenses(access_token, earliest, today)
+
+    today_iso = today.isoformat()
+    week_iso = week_start.isoformat()
+    month_iso = month_start.isoformat()
+    spent = {"daily": 0.0, "weekly": 0.0, "monthly": 0.0}
+    for r in rows:
+        d = r["spent_on"]
+        amt = float(r["amount_tzs"])
+        if d == today_iso:
+            spent["daily"] += amt
+        if d >= week_iso:
+            spent["weekly"] += amt
+        if d >= month_iso:
+            spent["monthly"] += amt
+
+    s = summary(access_token, 30)
+    settings = get_settings(access_token)
+    manual_daily = settings.get("daily")
+    auto = bool(s["monthly_income"]) and manual_daily is None
     base_daily = s["suggested_daily_limit"]
     if auto:
-        # Adaptive limit: what is left of this month's spendable money (80% of income)
-        # divided by the days left (including today). Overspending yesterday shrinks today's limit.
         nxt = month_start.replace(year=month_start.year + (month_start.month == 12), month=month_start.month % 12 + 1)
         days_left = (nxt - today).days
         spendable = s["monthly_income"] * 0.8
@@ -123,25 +156,47 @@ def status() -> dict:
         base_daily = _round500(spendable / (nxt - month_start).days)
         s["suggested_daily_limit"] = max(0, round((spendable - spent_before_today) / days_left))
         s["suggested_weekly_limit"] = base_daily * 7
-        s["limit_basis"] = (f"auto: 80% of your monthly earnings ({round(spendable):,} TZS) spread over the month = "
-                            f"{base_daily:,} TZS/day; today's limit adjusts to what is left for the remaining {days_left} days")
-    limits = {"daily": s["suggested_daily_limit"], "weekly": s["suggested_weekly_limit"],
-              "monthly": s["monthly_income"]}
+        s["limit_basis"] = (
+            f"auto: 80% of your monthly earnings ({round(spendable):,} TZS) spread over the month = "
+            f"{base_daily:,} TZS/day; today's limit adjusts to what is left for the remaining {days_left} days"
+        )
+
+    limits = {
+        "daily": s["suggested_daily_limit"],
+        "weekly": s["suggested_weekly_limit"],
+        "monthly": s["monthly_income"],
+    }
     out, alerts = {}, []
     names = {"daily": "today", "weekly": "this week", "monthly": "this month"}
     for k in ("daily", "weekly", "monthly"):
         lvl, pct = _level(spent[k], limits[k])
-        out[k] = {"spent": round(spent[k]), "limit": limits[k], "percent": pct, "level": lvl,
-                  "remaining": round(limits[k] - spent[k]) if limits[k] else None}
+        out[k] = {
+            "spent": round(spent[k]),
+            "limit": limits[k],
+            "percent": pct,
+            "level": lvl,
+            "remaining": round(limits[k] - spent[k]) if limits[k] is not None else None,
+        }
         if lvl == "over":
-            alerts.append({"level": "over", "message": f"You went over your limit {names[k]} by {round(spent[k]-limits[k]):,} TZS."})
+            alerts.append({"level": "over", "message": f"You went over your limit {names[k]} by {round(spent[k] - limits[k]):,} TZS."})
         elif lvl == "warn":
-            alerts.append({"level": "warn", "message": f"You have used {pct}% of your limit {names[k]}."})
-    # month projection
-    days_in_month = (month_start.replace(month=month_start.month % 12 + 1, day=1) if month_start.month < 12
-                     else month_start.replace(year=month_start.year + 1, month=1, day=1)) - month_start
-    projected = spent["monthly"] / today.day * days_in_month.days
+            if limits[k] == 0:
+                alerts.append({"level": "warn", "message": f"Your spendable limit {names[k]} is 0 TZS — try not to spend more."})
+            else:
+                alerts.append({"level": "warn", "message": f"You have used {pct}% of your limit {names[k]}."})
+
+    nxt_month = month_start.replace(year=month_start.year + (month_start.month == 12), month=month_start.month % 12 + 1)
+    days_in_month = (nxt_month - month_start).days
+    projected = spent["monthly"] / today.day * days_in_month
     if limits["monthly"] and projected > limits["monthly"] and out["monthly"]["level"] != "over":
         alerts.append({"level": "warn", "message": f"At this pace you will spend about {round(projected):,} TZS this month, above your income."})
-    return {"status": out, "alerts": alerts, "auto_limits": auto, "base_daily": base_daily, "projected_month": round(projected),
-            "limit_basis": s["limit_basis"], "per_purpose": s["per_purpose"], "reliability": s["reliability"]}
+    return {
+        "status": out,
+        "alerts": alerts,
+        "auto_limits": auto,
+        "base_daily": base_daily,
+        "projected_month": round(projected),
+        "limit_basis": s["limit_basis"],
+        "per_purpose": s["per_purpose"],
+        "reliability": s["reliability"],
+    }
